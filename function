@@ -231,3 +231,92 @@ def evaluateModel(
         "fn": int(cm[1, 0]),
         "tp": int(cm[1, 1]),
     }
+
+
+def topCoefficients(
+    modelOrGrid: Pipeline | GridSearchCV,
+    featureNames: List[str],
+    k: int = 10
+) -> pd.DataFrame:
+    """
+    Return the k largest-magnitude coefficients (positive and negative).
+
+    Args:
+        modelOrGrid: Fitted Pipeline or GridSearchCV.
+        featureNames: Names of features aligned with X columns.
+        k: How many top positive/negative coefficients to return.
+
+    Returns:
+        DataFrame with feature, coefficient, and absolute magnitude sorted by importance.
+    """
+    model = modelOrGrid.best_estimator_ if hasattr(
+        modelOrGrid, "best_estimator_") else modelOrGrid
+    logreg = model.named_steps["logreg"]
+    coefs = logreg.coef_.ravel()
+    df = pd.DataFrame({
+        "feature": featureNames,
+        "coef": coefs,
+        "absCoef": np.abs(coefs)
+    }).sort_values("absCoef", ascending=False).reset_index(drop=True)
+
+    topPos = df[df["coef"] > 0].head(k)
+    topNeg = df[df["coef"] < 0].head(k)
+    return pd.concat([topPos, topNeg], ignore_index=True)
+
+
+def printReport(modelOrGrid: Pipeline | GridSearchCV, X_test: np.ndarray, y_test: np.ndarray) -> None:
+    """
+    Print a detailed classification report for quick inspection.
+
+    Args:
+        modelOrGrid: Fitted Pipeline or GridSearchCV.
+        X_test: Test features.
+        y_test: Test labels.
+    """
+    model = modelOrGrid.best_estimator_ if hasattr(
+        modelOrGrid, "best_estimator_") else modelOrGrid
+    y_pred = model.predict(X_test)
+    print(classification_report(y_test, y_pred, zero_division=0))
+
+
+def main() -> None:
+    """
+    Minimal runnable example (edit paths as needed).
+    """
+    # Example assumes a combined dataset with a 'quality' column.
+    # If you have separate red/white CSVs, concatenate them first.
+    df = loadWineData("winequality_combined.csv")  # <-- replace with your path
+    y = makeBinaryLabel(df, qualityCol="quality", threshold=7)
+
+    # Drop the original quality column from features if present
+    X_train, X_test, y_train, y_test, featureNames = splitXY(
+        df, y, dropCols=["quality"], testSize=0.2)
+
+    # Baseline (no regularization)
+    baseline = trainBaselineLogReg(X_train, y_train)
+    baselineMetrics = evaluateModel(baseline, X_test, y_test)
+    print("Baseline (no regularization) metrics:", baselineMetrics)
+
+    # Regularized models with CV over L1/L2 and C
+    grid = trainRegularizedLogRegCV(
+        X_train, y_train,
+        penalties=("l1", "l2"),
+        Cs=np.logspace(-3, 3, 13),
+        cv=5,
+        scoring="f1",
+        nJobs=-1
+    )
+    print("Best params:", grid.best_params_)
+    regMetrics = evaluateModel(grid, X_test, y_test)
+    print("Regularized (CV) metrics:", regMetrics)
+
+    # Inspect most influential features
+    print("Top coefficients:")
+    print(topCoefficients(grid, featureNames, k=8))
+
+    # Detailed classification report
+    printReport(grid, X_test, y_test)
+
+
+if __name__ == "__main__":
+    main()
