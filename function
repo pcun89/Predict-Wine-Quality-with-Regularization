@@ -12,3 +12,222 @@ from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
 )
 
+
+def loadWineData(csvPath: str) -> pd.DataFrame:
+    """
+    Load the Wine Quality dataset from a CSV file.
+
+    Args:
+        csvPath: Path to the CSV file (e.g., 'winequality-red.csv' or a combined dataset).
+
+    Returns:
+        A Pandas DataFrame with the dataset.
+    """
+    return pd.read_csv(csvPath)
+
+
+def makeBinaryLabel(df: pd.DataFrame, qualityCol: str = "quality", threshold: int = 7) -> pd.Series:
+    """
+    Convert a numeric wine quality score into a binary label.
+
+    Args:
+        df: Input DataFrame containing a quality column.
+        qualityCol: Name of the column with 0–10 quality scores.
+        threshold: Score >= threshold -> 1 ('good'), else 0 ('bad').
+
+    Returns:
+        A Pandas Series of binary labels aligned with df's index.
+    """
+    return (df[qualityCol] >= threshold).astype(int)
+
+
+def splitXY(
+    df: pd.DataFrame,
+    target: pd.Series,
+    dropCols: Optional[Iterable[str]] = None,
+    testSize: float = 0.2,
+    randomState: int = 42,
+    stratify: bool = True
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[str]]:
+    """
+    Split features/labels into train/test. Drops specified columns from features.
+
+    Args:
+        df: Full feature DataFrame.
+        target: Binary target Series.
+        dropCols: Columns to drop (e.g., ['quality'] if present).
+        testSize: Fraction for the test split.
+        randomState: RNG seed for reproducibility.
+        stratify: Whether to stratify by the target.
+
+    Returns:
+        X_train, X_test, y_train, y_test, featureNames
+    """
+    if dropCols:
+        X = df.drop(columns=list(dropCols))
+    else:
+        X = df.copy()
+
+    featureNames = list(X.columns)
+    y = target.values
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X.values,
+        y,
+        test_size=testSize,
+        random_state=randomState,
+        stratify=y if stratify else None
+    )
+    return X_train, X_test, y_train, y_test, featureNames
+
+
+def buildPipeline(penalty: str = "none", C: Optional[float] = None, maxIter: int = 5000) -> Pipeline:
+    """
+    Build a sklearn Pipeline with StandardScaler + LogisticRegression.
+
+    Args:
+        penalty: 'none', 'l1', or 'l2'.
+        C: Inverse regularization strength (larger -> less regularization). Ignored if penalty='none'.
+        maxIter: Max iterations for solver.
+
+    Returns:
+        A sklearn Pipeline ready to fit/predict.
+    """
+    # Choose solver compatible with penalties:
+    # - 'lbfgs' supports 'none' and 'l2'
+    # - 'saga' supports 'l1' and 'l2' (and elasticnet)
+    if penalty == "none":
+        solver = "lbfgs"
+        logReg = LogisticRegression(
+            penalty="none",
+            solver=solver,
+            max_iter=maxIter,
+            n_jobs=None
+        )
+    elif penalty in ("l1", "l2"):
+        solver = "saga"
+        logReg = LogisticRegression(
+            penalty=penalty,
+            C=C if C is not None else 1.0,
+            solver=solver,
+            max_iter=maxIter,
+            n_jobs=None
+        )
+    else:
+        raise ValueError("penalty must be one of {'none', 'l1', 'l2'}")
+
+    pipe = Pipeline(steps=[
+        ("scaler", StandardScaler()),
+        ("logreg", logReg)
+    ])
+    return pipe
+
+
+def trainBaselineLogReg(X_train: np.ndarray, y_train: np.ndarray) -> Pipeline:
+    """
+    Train a baseline Logistic Regression model WITHOUT regularization.
+
+    Args:
+        X_train: Training features.
+        y_train: Training labels.
+
+    Returns:
+        Fitted sklearn Pipeline.
+    """
+    model = buildPipeline(penalty="none")
+    model.fit(X_train, y_train)
+    return model
+
+
+def trainRegularizedLogRegCV(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    penalties: Tuple[str, ...] = ("l1", "l2"),
+    Cs: Iterable[float] = tuple(np.logspace(-3, 3, 13)),
+    cv: int = 5,
+    scoring: str = "f1",
+    nJobs: Optional[int] = None
+) -> GridSearchCV:
+    """
+    Train a regularized Logistic Regression using GridSearchCV over penalties and C.
+
+    Args:
+        X_train: Training features.
+        y_train: Training labels.
+        penalties: Which penalties to consider ('l1', 'l2').
+        Cs: Grid of C values to search (inverse regularization strength).
+        cv: Number of cross-validation folds.
+        scoring: Metric for model selection (e.g., 'accuracy', 'precision', 'recall', 'f1').
+        nJobs: Parallelism for GridSearchCV; None uses 1, -1 uses all cores.
+
+    Returns:
+        A fitted GridSearchCV object with best_estimator_ available.
+    """
+    pipe = buildPipeline(
+        penalty="l2", C=1.0)  # placeholder; params will be overridden in grid
+
+    paramGrid = {
+        "logreg__penalty": list(penalties),
+        "logreg__C": list(Cs),
+        # solver is already 'saga' for l1/l2 in buildPipeline when penalty != 'none',
+        # but GridSearch will override penalty only; 'saga' works for both l1 and l2.
+        # Keep max_iter large in buildPipeline to ensure convergence.
+    }
+
+    # Replace the pipeline's logistic step with a saga-based model so both L1/L2 work:
+    pipe = Pipeline(steps=[
+        ("scaler", StandardScaler()),
+        ("logreg", LogisticRegression(solver="saga", max_iter=5000))
+    ])
+
+    grid = GridSearchCV(
+        estimator=pipe,
+        param_grid=paramGrid,
+        scoring=scoring,
+        cv=cv,
+        n_jobs=nJobs,
+        refit=True,
+        return_train_score=True
+    )
+    grid.fit(X_train, y_train)
+    return grid
+
+
+def evaluateModel(
+    modelOrGrid: Pipeline | GridSearchCV,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    average: str = "binary"
+) -> Dict[str, float]:
+    """
+    Evaluate a fitted model (Pipeline or GridSearchCV) on test data.
+
+    Args:
+        modelOrGrid: Fitted Pipeline or GridSearchCV (with best_estimator_).
+        X_test: Test features.
+        y_test: Test labels.
+        average: Averaging for precision/recall/f1 ('binary', 'macro', etc.).
+
+    Returns:
+        Dict with metrics: accuracy, precision, recall, f1, and confusion matrix entries.
+    """
+    model = modelOrGrid.best_estimator_ if hasattr(
+        modelOrGrid, "best_estimator_") else modelOrGrid
+    y_pred = model.predict(X_test)
+
+    acc = accuracy_score(y_test, y_pred)
+    prec = precision_score(y_test, y_pred, zero_division=0, average=average)
+    rec = recall_score(y_test, y_pred, zero_division=0, average=average)
+    f1 = f1_score(y_test, y_pred, zero_division=0, average=average)
+    cm = confusion_matrix(y_test, y_pred)
+
+    return {
+        "accuracy": float(acc),
+        "precision": float(prec),
+        "recall": float(rec),
+        "f1": float(f1),
+        "tn": int(cm[0, 0]),
+        "fp": int(cm[0, 1]),
+        "fn": int(cm[1, 0]),
+        "tp": int(cm[1, 1]),
+    }
